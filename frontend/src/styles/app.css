@@ -281,9 +281,9 @@ input, textarea, select {
   background-color: var(--bg-primary);
 }
 
-/* Mobile Topbar */
+/* Topbar with Burger Menu */
 .mobile-topbar {
-  display: none;
+  display: flex;
   position: fixed;
   top: 0;
   left: 0;
@@ -295,6 +295,7 @@ input, textarea, select {
   justify-content: space-between;
   padding: 0 1rem;
   z-index: 50;
+  transition: left 0.25s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .mobile-brand {
@@ -333,7 +334,9 @@ input, textarea, select {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding-left: var(--sidebar-width);
+  padding-left: 0;
+  padding-top: 52px;
+  transition: padding-left 0.25s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .content-area {
@@ -346,6 +349,22 @@ input, textarea, select {
 
 /* Wide layout for desktop editor (>= 769px) - preserves standard mobile max-width */
 @media (min-width: 769px) {
+  .app-container.sidebar-open .main-wrapper {
+    padding-left: var(--sidebar-width);
+  }
+
+  .app-container.sidebar-open .mobile-topbar {
+    left: var(--sidebar-width);
+  }
+
+  .app-container.sidebar-open .drawer-backdrop {
+    display: none;
+  }
+
+  .sidebar {
+    box-shadow: none;
+  }
+
   .content-area.content-area-wide {
     max-width: calc(100% - 3rem);
     padding: 1.5rem 1.5rem 4rem 1.5rem;
@@ -365,7 +384,7 @@ input, textarea, select {
   }
 }
 
-/* Mobile Sidebar Drawer Overlay */
+/* Sidebar Drawer Overlay */
 .drawer-backdrop {
   display: none;
   position: fixed;
@@ -373,6 +392,10 @@ input, textarea, select {
   background-color: rgba(15, 15, 15, 0.4);
   z-index: 90;
   backdrop-filter: blur(2px);
+}
+
+.drawer-backdrop.open {
+  display: block;
 }
 
 /* ============================================================================
@@ -392,6 +415,13 @@ input, textarea, select {
   flex-direction: column;
   z-index: 100;
   overflow-y: auto;
+  transform: translateX(-100%);
+  transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  box-shadow: var(--shadow-lg);
+}
+
+.sidebar.open {
+  transform: translateX(0);
 }
 
 .sidebar-header {
@@ -722,10 +752,10 @@ input, textarea, select {
 }
 
 .page-card-title {
-  font-size: 1.25rem;
+  font-size: 1.45rem;
   font-weight: 600;
   color: var(--text-primary);
-  margin-bottom: 0.45rem;
+  margin-bottom: 0;
   line-height: 1.35;
 }
 
@@ -1113,8 +1143,8 @@ input, textarea, select {
 
 .toc-wrapper {
   position: sticky;
-  top: 2rem;
-  max-height: calc(100vh - 4rem);
+  top: calc(52px + 1.5rem);
+  max-height: calc(100vh - 52px - 3rem);
   overflow-y: auto;
   padding-left: 1rem;
   border-left: 1px solid var(--border-color);
@@ -1715,32 +1745,8 @@ input, textarea, select {
    ============================================================================ */
 
 @media (max-width: 768px) {
-  .mobile-topbar {
-    display: flex;
-  }
-
-  .main-wrapper {
-    padding-left: 0;
-    padding-top: 52px;
-  }
-
-  .sidebar {
-    transform: translateX(-100%);
-    transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-    box-shadow: var(--shadow-lg);
-    z-index: 100;
-  }
-
-  .sidebar.open {
-    transform: translateX(0);
-  }
-
   .sidebar-close-btn {
     display: flex;
-  }
-
-  .drawer-backdrop.open {
-    display: block;
   }
 
   .content-area {

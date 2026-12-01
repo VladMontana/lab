@@ -438,7 +438,6 @@ pub async fn save_upload_field(
 
         if total_bytes > effective_max_bytes {
             drop(temp_file);
-            while let Some(Ok(_)) = field.next().await {}
             return Err(AppError::file_too_large(effective_max_bytes as usize));
         }
 

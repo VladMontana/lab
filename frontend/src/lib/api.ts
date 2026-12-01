@@ -128,11 +128,13 @@ export interface AssetResponse {
   kind: string; // 'image' | 'attachment'
   url: string;
   created_at: string;
+  is_published?: boolean;
 }
 
 export interface AdminUserDto {
   id: number;
   username: string;
+  role: 'admin' | 'teacher' | string;
 }
 
 export interface LoginRequest {
@@ -153,7 +155,17 @@ export interface LogoutResponse {
 export interface MeResponse {
   id: number;
   username: string;
+  role: 'admin' | 'teacher' | string;
   csrf_token: string;
+}
+
+export interface AdminAccountItem {
+  id: number;
+  username: string;
+  role: 'admin' | 'teacher' | string;
+  subject_ids: string[];
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ApiErrorDetail {
@@ -471,6 +483,31 @@ export class ApiClient {
       'DELETE',
       `/api/admin/pages/${encodeURIComponent(pageId)}/assets/${encodeURIComponent(assetId)}`
     );
+  }
+
+  // --- Admin Users (Teachers) ---
+
+  public async getAdminUsers(): Promise<AdminAccountItem[]> {
+    return this.request<AdminAccountItem[]>('GET', '/api/admin/users');
+  }
+
+  public async createAdminUser(req: {
+    username: string;
+    password: string;
+    subject_ids: string[];
+  }): Promise<AdminAccountItem> {
+    return this.request<AdminAccountItem>('POST', '/api/admin/users', { body: req });
+  }
+
+  public async updateAdminUser(
+    id: number,
+    req: { password?: string; subject_ids?: string[] }
+  ): Promise<{ success: boolean }> {
+    return this.request<{ success: boolean }>('PATCH', `/api/admin/users/${id}`, { body: req });
+  }
+
+  public async deleteAdminUser(id: number): Promise<{ success: boolean }> {
+    return this.request<{ success: boolean }>('DELETE', `/api/admin/users/${id}`);
   }
 }
 

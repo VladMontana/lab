@@ -119,6 +119,7 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 pub struct SessionAdmin {
     pub admin_id: i64,
     pub username: String,
+    pub role: String,
     pub token_hash: String,
 }
 
@@ -152,9 +153,9 @@ pub async fn validate_session(
     let token_hash = hash_session_token(raw_token);
     let now = chrono::Utc::now().to_rfc3339();
 
-    let record = sqlx::query_as::<_, (i64, String)>(
+    let record = sqlx::query_as::<_, (i64, String, String)>(
         r#"
-        SELECT a.id, a.username
+        SELECT a.id, a.username, a.role
         FROM sessions s
         JOIN admin a ON s.admin_id = a.id
         WHERE s.token_hash = ? AND s.expires_at > ?
@@ -166,9 +167,10 @@ pub async fn validate_session(
     .await
     .map_err(AppError::Database)?;
 
-    Ok(record.map(|(admin_id, username)| SessionAdmin {
+    Ok(record.map(|(admin_id, username, role)| SessionAdmin {
         admin_id,
         username,
+        role,
         token_hash,
     }))
 }
@@ -489,6 +491,10 @@ pub fn validate_origin(headers: &HeaderMap, config: &Config) -> Result<(), AppEr
 
     let base_clean = config.base_url.trim_end_matches('/');
     if origin_clean == base_clean
+        || origin_clean == "http://localhost"
+        || origin_clean == "http://127.0.0.1"
+        || origin_clean == "https://localhost"
+        || origin_clean == "https://127.0.0.1"
         || origin_clean.starts_with("http://localhost:")
         || origin_clean.starts_with("http://127.0.0.1:")
         || origin_clean.starts_with("https://localhost:")
@@ -525,8 +531,51 @@ pub fn validate_csrf_token(headers: &HeaderMap, expected_token: &str) -> Result<
 pub struct AdminUser {
     pub id: i64,
     pub username: String,
+    pub role: String,
     pub session_token_hash: String,
     pub csrf_token: String,
+}
+
+impl AdminUser {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+
+    pub fn require_admin(&self) -> Result<(), AppError> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "Administrator privileges required".to_string(),
+            ))
+        }
+    }
+
+    pub async fn check_subject_access(
+        &self,
+        pool: &DbPool,
+        subject_id: &str,
+    ) -> Result<(), AppError> {
+        if self.is_admin() {
+            return Ok(());
+        }
+        let has_access: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM admin_subject_access WHERE admin_id = ? AND subject_id = ?",
+        )
+        .bind(self.id)
+        .bind(subject_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(AppError::Database)?;
+
+        if has_access.is_some() {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "You do not have access to this subject".to_string(),
+            ))
+        }
+    }
 }
 
 impl FromRequestParts<AppState> for AdminUser {
@@ -548,6 +597,7 @@ impl FromRequestParts<AppState> for AdminUser {
         Ok(AdminUser {
             id: session.admin_id,
             username: session.username,
+            role: session.role,
             session_token_hash: session.token_hash,
             csrf_token,
         })
@@ -576,6 +626,7 @@ impl FromRequestParts<AppState> for OptionalAdminUser {
                 Ok(OptionalAdminUser(Some(AdminUser {
                     id: session.admin_id,
                     username: session.username,
+                    role: session.role,
                     session_token_hash: session.token_hash,
                     csrf_token,
                 })))

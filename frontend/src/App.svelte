@@ -32,16 +32,17 @@
   }
 </script>
 
-<div class="app-container">
+<div class="app-container" class:sidebar-open={$mobileSidebarOpen}>
   <!-- Mobile Topbar (< 768px) -->
   <header class="mobile-topbar" aria-label="Мобильная шапка">
     <button
       type="button"
       class="mobile-menu-btn"
       onclick={toggleMobileMenu}
-      aria-label="Открыть меню"
+      aria-label={$mobileSidebarOpen ? 'Закрыть меню' : 'Открыть меню'}
+      aria-expanded={$mobileSidebarOpen}
     >
-      ☰
+      {$mobileSidebarOpen ? '✕' : '☰'}
     </button>
     <a href="/" class="mobile-brand" onclick={closeMobileDrawer}>
       <img src="/book-icon.svg" alt="LabNotes" class="mobile-logo-icon" width="22" height="22" />
@@ -67,7 +68,7 @@
   <main class="main-wrapper">
     <div
       class="content-area"
-      class:content-area-wide={$router.name === 'admin-editor' || $router.name === 'admin-editor-new'}
+      class:content-area-wide={$router.name === 'admin-editor' || $router.name === 'admin-editor-new' || $router.name === 'admin-dashboard'}
     >
       {#if $router.name === 'catalog'}
         <Catalog />

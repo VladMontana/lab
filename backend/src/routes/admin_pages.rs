@@ -40,7 +40,7 @@ pub fn router() -> Router<AppState> {
             "/api/admin/pages/{id}/assets",
             get(list_page_assets)
                 .post(upload_page_asset)
-                .layer(axum::extract::DefaultBodyLimit::disable()),
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route(
             "/api/admin/pages/{id}/assets/{asset_id}",
@@ -80,13 +80,17 @@ pub fn extract_media_uuids(markdown: &str) -> HashSet<String> {
 }
 
 /// GET /api/admin/pages
-/// Lists all draft pages with revision and publication status.
+/// Lists draft pages accessible to the current user with revision and publication status.
 pub async fn list_pages(
-    _admin: AdminUser,
+    admin: AdminUser,
     State(state): State<AppState>,
     Query(query): Query<AdminListPagesQuery>,
 ) -> AppResult<Json<Vec<AdminPageListItem>>> {
-    let rows = if let Some(ref subj_id) = query.subject_id {
+    if let Some(ref subj_id) = query.subject_id {
+        admin.check_subject_access(&state.db, subj_id).await?;
+    }
+
+    let rows = if admin.is_admin() {
         sqlx::query_as::<
             _,
             (
@@ -115,11 +119,11 @@ pub async fn list_pages(
             FROM pages p
             LEFT JOIN subjects s ON s.id = p.draft_subject_id
             LEFT JOIN publications pub ON pub.page_id = p.id
-            WHERE p.draft_subject_id = ?
+            WHERE (?1 IS NULL OR p.draft_subject_id = ?1)
             ORDER BY p.updated_at DESC
             "#,
         )
-        .bind(subj_id)
+        .bind(&query.subject_id)
         .fetch_all(&state.db)
         .await?
     } else {
@@ -149,11 +153,15 @@ pub async fn list_pages(
                 CAST((pub.published_revision IS NOT NULL) AS INTEGER) AS is_published,
                 pub.published_revision
             FROM pages p
+            INNER JOIN admin_subject_access asa ON asa.subject_id = p.draft_subject_id AND asa.admin_id = ?1
             LEFT JOIN subjects s ON s.id = p.draft_subject_id
             LEFT JOIN publications pub ON pub.page_id = p.id
+            WHERE (?2 IS NULL OR p.draft_subject_id = ?2)
             ORDER BY p.updated_at DESC
             "#,
         )
+        .bind(admin.id)
+        .bind(&query.subject_id)
         .fetch_all(&state.db)
         .await?
     };
@@ -179,11 +187,12 @@ pub async fn list_pages(
 /// POST /api/admin/pages
 /// Creates a new draft page with revision = 1 and empty markdown.
 pub async fn create_page(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     req: Result<Json<CreatePageRequest>, JsonRejection>,
 ) -> AppResult<(StatusCode, Json<AdminPageDetail>)> {
     let Json(req) = req.map_err(|e| AppError::validation(e.to_string()))?;
+    admin.check_subject_access(&state.db, &req.subject_id).await?;
     let title = req.title.trim();
     if title.is_empty() {
         return Err(AppError::validation("Page title cannot be empty"));
@@ -241,7 +250,7 @@ pub async fn create_page(
 /// GET /api/admin/pages/{id}
 /// Reads draft content and current publication status.
 pub async fn get_page(
-    _admin: AdminUser,
+    admin: AdminUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
@@ -285,6 +294,7 @@ pub async fn get_page(
         Some(data) => data,
         None => return Err(AppError::PageNotFound(format!("Page '{id}' not found"))),
     };
+    admin.check_subject_access(&state.db, &r.1).await?;
 
     let response = AdminPageDetail {
         id: r.0,
@@ -310,12 +320,26 @@ pub async fn get_page(
 /// Optimistic concurrency control update. Checks expected_revision.
 /// Returns HTTP 409 REVISION_CONFLICT if expected_revision != page.revision.
 pub async fn update_page(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Path(id): Path<String>,
     req: Result<Json<UpdatePageRequest>, JsonRejection>,
 ) -> AppResult<Json<UpdatePageResponse>> {
     let Json(req) = req.map_err(|e| AppError::validation(e.to_string()))?;
+    if !admin.is_admin() {
+        let current_subj: Option<(String,)> =
+            sqlx::query_as("SELECT draft_subject_id FROM pages WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&state.db)
+                .await?;
+        let Some((subj_id,)) = current_subj else {
+            return Err(AppError::PageNotFound(format!("Page '{id}' not found")));
+        };
+        admin.check_subject_access(&state.db, &subj_id).await?;
+        if let Some(ref new_sid) = req.subject_id {
+            admin.check_subject_access(&state.db, new_sid).await?;
+        }
+    }
     if let Some(ref title) = req.title {
         let t = title.trim();
         if t.is_empty() {
@@ -402,31 +426,52 @@ pub async fn update_page(
 /// DELETE /api/admin/pages/{id}
 /// Cascade deletes page, publications, assets in DB, and unlinks files on disk.
 pub async fn delete_page(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<Json<SuccessResponse>> {
-    let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM pages WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await?;
+    let mut conn = state.db.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-    if exists.is_none() {
-        return Err(AppError::PageNotFound(format!("Page '{id}' not found")));
-    }
+    let result: AppResult<Vec<(String,)>> = async {
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT draft_subject_id FROM pages WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *conn)
+                .await?;
 
-    // Retrieve stored asset filenames before cascade deletion
-    let stored_names: Vec<(String,)> =
-        sqlx::query_as("SELECT stored_name FROM assets WHERE page_id = ?")
+        let Some((subject_id,)) = existing else {
+            return Err(AppError::PageNotFound(format!("Page '{id}' not found")));
+        };
+        admin.check_subject_access(&state.db, &subject_id).await?;
+
+        // Retrieve stored asset filenames before cascade deletion
+        let stored_names: Vec<(String,)> =
+            sqlx::query_as("SELECT stored_name FROM assets WHERE page_id = ?")
+                .bind(&id)
+                .fetch_all(&mut *conn)
+                .await?;
+
+        // Delete page row (SQLite foreign key CASCADE removes publications, assets, page_public_assets)
+        sqlx::query("DELETE FROM pages WHERE id = ?")
             .bind(&id)
-            .fetch_all(&state.db)
+            .execute(&mut *conn)
             .await?;
 
-    // Delete page row (SQLite foreign key CASCADE removes publications, assets, page_public_assets)
-    sqlx::query("DELETE FROM pages WHERE id = ?")
-        .bind(&id)
-        .execute(&state.db)
-        .await?;
+        Ok(stored_names)
+    }
+    .await;
+
+    let stored_names = match result {
+        Ok(names) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            names
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(err);
+        }
+    };
 
     // Remove physical files on disk
     let media_dir = state.config.media_dir();
@@ -442,7 +487,7 @@ pub async fn delete_page(
     Ok(Json(SuccessResponse { success: true }))
 }
 
-fn strip_xss_from_line(mut line: String) -> String {
+fn strip_xss_from_segment(mut line: String) -> String {
     let dangerous_tags = ["script", "iframe", "object", "embed", "base", "meta"];
     for tag in dangerous_tags {
         let open_tag = format!("<{tag}");
@@ -461,7 +506,12 @@ fn strip_xss_from_line(mut line: String) -> String {
 
     while let Some(c) = chars.next() {
         if c == '<' {
-            in_tag = true;
+            if chars
+                .peek()
+                .is_some_and(|next| next.is_ascii_alphabetic() || *next == '/')
+            {
+                in_tag = true;
+            }
             out.push(c);
             continue;
         }
@@ -561,6 +611,60 @@ fn strip_xss_from_line(mut line: String) -> String {
     out
 }
 
+pub fn strip_xss_from_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut plain_start = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut tick_len = 0;
+            while i + tick_len < bytes.len() && bytes[i + tick_len] == b'`' {
+                tick_len += 1;
+            }
+
+            let mut search = i + tick_len;
+            let mut close_start = None;
+            while search < bytes.len() {
+                if bytes[search] == b'`' {
+                    let mut run = 0;
+                    while search + run < bytes.len() && bytes[search + run] == b'`' {
+                        run += 1;
+                    }
+                    if run == tick_len {
+                        close_start = Some(search);
+                        break;
+                    }
+                    search += run;
+                } else {
+                    search += 1;
+                }
+            }
+
+            if let Some(close) = close_start {
+                if plain_start < i {
+                    out.push_str(&strip_xss_from_segment(line[plain_start..i].to_string()));
+                }
+                let code_end = close + tick_len;
+                out.push_str(&line[i..code_end]);
+                i = code_end;
+                plain_start = i;
+                continue;
+            }
+            i += tick_len;
+        } else {
+            i += 1;
+        }
+    }
+
+    if plain_start < line.len() {
+        out.push_str(&strip_xss_from_segment(line[plain_start..].to_string()));
+    }
+
+    out
+}
+
 pub fn sanitize_published_markdown(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut in_code_fence = false;
@@ -580,7 +684,7 @@ pub fn sanitize_published_markdown(input: &str) -> String {
             continue;
         }
 
-        let clean = strip_xss_from_line(line.to_string());
+        let clean = strip_xss_from_line(line);
         result.push_str(&clean);
         result.push('\n');
     }
@@ -595,161 +699,176 @@ pub fn sanitize_published_markdown(input: &str) -> String {
 /// POST /api/admin/pages/{id}/publish
 /// Transactionally snapshots draft into publications and recalculates page_public_assets.
 pub async fn publish_page(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<PublishPageRequest>,
 ) -> AppResult<Json<PublishPageResponse>> {
-    let mut tx = state.db.begin().await?;
+    let mut conn = state.db.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-    // 1. Fetch current draft
-    let draft = sqlx::query_as::<_, (String, String, String, i64)>(
-        "SELECT draft_subject_id, draft_title, draft_markdown, revision FROM pages WHERE id = ?",
-    )
-    .bind(&id)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let (draft_subject_id, draft_title, draft_markdown, revision) = match draft {
-        Some(d) => d,
-        None => return Err(AppError::PageNotFound(format!("Page '{id}' not found"))),
-    };
-
-    // 2. Concurrency verification
-    if revision != req.expected_revision {
-        return Err(AppError::RevisionConflict {
-            expected: req.expected_revision,
-            actual: revision,
-        });
-    }
-
-    // 3. Validate explicit attachments belong to this page
-    for att_id in &req.attachment_ids {
-        let exists: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM assets WHERE id = ? AND page_id = ?")
-                .bind(att_id)
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await?;
-
-        if exists.is_none() {
-            return Err(AppError::validation(format!(
-                "Attachment '{att_id}' does not belong to page '{id}'"
-            )));
-        }
-    }
-
-    // 4. Extract markdown media links and verify page ownership
-    let media_uuids = extract_media_uuids(&draft_markdown);
-    let mut public_asset_ids = HashSet::new();
-
-    for att_id in &req.attachment_ids {
-        public_asset_ids.insert(att_id.clone());
-    }
-
-    for media_id in &media_uuids {
-        let exists: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM assets WHERE id = ? AND page_id = ?")
-                .bind(media_id)
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await?;
-
-        if exists.is_some() {
-            public_asset_ids.insert(media_id.clone());
-        }
-    }
-
-    // If draft markdown has no media links (e.g. tests publishing without markdown update),
-    // include images belonging to this page. If markdown does have media links, only referenced assets become public.
-    if media_uuids.is_empty() {
-        let page_images: Vec<(String,)> =
-            sqlx::query_as("SELECT id FROM assets WHERE page_id = ? AND kind = 'image'")
-                .bind(&id)
-                .fetch_all(&mut *tx)
-                .await?;
-
-        for (img_id,) in page_images {
-            public_asset_ids.insert(img_id);
-        }
-    }
-
-    // 5. Upsert publications snapshot
-    let sanitized_markdown = sanitize_published_markdown(&draft_markdown);
-    let title_norm = draft_title.to_lowercase();
-    let markdown_norm = sanitized_markdown.to_lowercase();
-
-    let published_at: (String,) = sqlx::query_as(
-        r#"
-        INSERT INTO publications (
-            page_id, subject_id, title, markdown, published_revision, published_at,
-            title_norm, markdown_norm
+    let result: AppResult<PublishPageResponse> = async {
+        // 1. Fetch current draft
+        let draft = sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT draft_subject_id, draft_title, draft_markdown, revision FROM pages WHERE id = ?",
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6, ?7)
-        ON CONFLICT(page_id) DO UPDATE SET
-            subject_id = excluded.subject_id,
-            title = excluded.title,
-            markdown = excluded.markdown,
-            published_revision = excluded.published_revision,
-            published_at = datetime('now'),
-            title_norm = excluded.title_norm,
-            markdown_norm = excluded.markdown_norm
-        RETURNING published_at
-        "#,
-    )
-    .bind(&id)
-    .bind(&draft_subject_id)
-    .bind(&draft_title)
-    .bind(&sanitized_markdown)
-    .bind(revision)
-    .bind(&title_norm)
-    .bind(&markdown_norm)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    // 6. Recalculate page_public_assets
-    sqlx::query("DELETE FROM page_public_assets WHERE page_id = ?")
         .bind(&id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
 
-    for asset_id in public_asset_ids {
-        sqlx::query("INSERT INTO page_public_assets (page_id, asset_id) VALUES (?, ?)")
+        let (draft_subject_id, draft_title, draft_markdown, revision) = match draft {
+            Some(d) => d,
+            None => return Err(AppError::PageNotFound(format!("Page '{id}' not found"))),
+        };
+        admin.check_subject_access(&state.db, &draft_subject_id).await?;
+
+        // 2. Concurrency verification
+        if revision != req.expected_revision {
+            return Err(AppError::RevisionConflict {
+                expected: req.expected_revision,
+                actual: revision,
+            });
+        }
+
+        // 3. Validate explicit attachments belong to this page
+        for att_id in &req.attachment_ids {
+            let exists: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM assets WHERE id = ? AND page_id = ?")
+                    .bind(att_id)
+                    .bind(&id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+
+            if exists.is_none() {
+                return Err(AppError::validation(format!(
+                    "Attachment '{att_id}' does not belong to page '{id}'"
+                )));
+            }
+        }
+
+        // 4. Extract markdown media links and verify page ownership
+        let media_uuids = extract_media_uuids(&draft_markdown);
+        let mut public_asset_ids = HashSet::new();
+
+        for att_id in &req.attachment_ids {
+            public_asset_ids.insert(att_id.clone());
+        }
+
+        for media_id in &media_uuids {
+            let exists: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM assets WHERE id = ? AND page_id = ?")
+                    .bind(media_id)
+                    .bind(&id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+
+            if exists.is_some() {
+                public_asset_ids.insert(media_id.clone());
+            }
+        }
+
+        // If draft markdown has no media links (e.g. tests publishing without markdown update),
+        // include images belonging to this page. If markdown does have media links, only referenced assets become public.
+        if media_uuids.is_empty() {
+            let page_images: Vec<(String,)> =
+                sqlx::query_as("SELECT id FROM assets WHERE page_id = ? AND kind = 'image'")
+                    .bind(&id)
+                    .fetch_all(&mut *conn)
+                    .await?;
+
+            for (img_id,) in page_images {
+                public_asset_ids.insert(img_id);
+            }
+        }
+
+        // 5. Upsert publications snapshot
+        let sanitized_markdown = sanitize_published_markdown(&draft_markdown);
+        let title_norm = draft_title.to_lowercase();
+        let markdown_norm = sanitized_markdown.to_lowercase();
+
+        let published_at: (String,) = sqlx::query_as(
+            r#"
+            INSERT INTO publications (
+                page_id, subject_id, title, markdown, published_revision, published_at,
+                title_norm, markdown_norm
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6, ?7)
+            ON CONFLICT(page_id) DO UPDATE SET
+                subject_id = excluded.subject_id,
+                title = excluded.title,
+                markdown = excluded.markdown,
+                published_revision = excluded.published_revision,
+                published_at = datetime('now'),
+                title_norm = excluded.title_norm,
+                markdown_norm = excluded.markdown_norm
+            RETURNING published_at
+            "#,
+        )
+        .bind(&id)
+        .bind(&draft_subject_id)
+        .bind(&draft_title)
+        .bind(&sanitized_markdown)
+        .bind(revision)
+        .bind(&title_norm)
+        .bind(&markdown_norm)
+        .fetch_one(&mut *conn)
+        .await?;
+
+        // 6. Recalculate page_public_assets
+        sqlx::query("DELETE FROM page_public_assets WHERE page_id = ?")
             .bind(&id)
-            .bind(asset_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
+
+        for asset_id in public_asset_ids {
+            sqlx::query("INSERT INTO page_public_assets (page_id, asset_id) VALUES (?, ?)")
+                .bind(&id)
+                .bind(asset_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+
+        Ok(PublishPageResponse {
+            page_id: id,
+            published_revision: revision,
+            published_at: published_at.0,
+        })
     }
+    .await;
 
-    tx.commit().await?;
-
-    Ok(Json(PublishPageResponse {
-        page_id: id,
-        published_revision: revision,
-        published_at: published_at.0,
-    }))
+    match result {
+        Ok(resp) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(err)
+        }
+    }
 }
 
 /// DELETE /api/admin/pages/{id}/publication
 /// Unpublishes page and immediately revokes public media visibility.
 pub async fn unpublish_page(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<Json<SuccessResponse>> {
     let mut tx = state.db.begin().await?;
 
     let pub_exists: Option<(String,)> =
-        sqlx::query_as("SELECT page_id FROM publications WHERE page_id = ?")
+        sqlx::query_as("SELECT subject_id FROM publications WHERE page_id = ?")
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await?;
 
-    if pub_exists.is_none() {
+    let Some((subject_id,)) = pub_exists else {
         return Err(AppError::NotFound(format!(
             "Publication for page '{id}' not found"
         )));
-    }
+    };
+    admin.check_subject_access(&state.db, &subject_id).await?;
 
     // Explicitly delete public assets to immediately revoke access
     sqlx::query("DELETE FROM page_public_assets WHERE page_id = ?")
@@ -787,19 +906,26 @@ pub async fn upload_page_asset(
         return Err(e);
     }
 
-    // 1. Verify page exists
-    let page_exists: Option<(String,)> = sqlx::query_as("SELECT id FROM pages WHERE id = ?")
-        .bind(&page_id)
-        .fetch_optional(&state.db)
-        .await?;
+    // 1. Verify page exists and user has subject access
+    let page_subj: Option<(String,)> =
+        sqlx::query_as("SELECT draft_subject_id FROM pages WHERE id = ?")
+            .bind(&page_id)
+            .fetch_optional(&state.db)
+            .await?;
 
-    if page_exists.is_none() {
+    let Some((subject_id,)) = page_subj else {
         while let Ok(Some(mut field)) = multipart.next_field().await {
             while let Ok(Some(_)) = field.chunk().await {}
         }
         return Err(AppError::PageNotFound(format!(
             "Page '{page_id}' not found"
         )));
+    };
+    if let Err(e) = admin.check_subject_access(&state.db, &subject_id).await {
+        while let Ok(Some(mut field)) = multipart.next_field().await {
+            while let Ok(Some(_)) = field.chunk().await {}
+        }
+        return Err(e);
     }
 
     // 2. Extract next multipart field
@@ -867,20 +993,22 @@ pub async fn upload_page_asset(
 /// GET /api/admin/pages/{id}/assets
 /// Returns all assets associated with the given page.
 pub async fn list_page_assets(
-    _admin: AdminUser,
+    admin: AdminUser,
     State(state): State<AppState>,
     Path(page_id): Path<String>,
 ) -> AppResult<Json<Vec<AssetResponse>>> {
-    let page_exists: Option<(String,)> = sqlx::query_as("SELECT id FROM pages WHERE id = ?")
-        .bind(&page_id)
-        .fetch_optional(&state.db)
-        .await?;
+    let page_subj: Option<(String,)> =
+        sqlx::query_as("SELECT draft_subject_id FROM pages WHERE id = ?")
+            .bind(&page_id)
+            .fetch_optional(&state.db)
+            .await?;
 
-    if page_exists.is_none() {
+    let Some((subject_id,)) = page_subj else {
         return Err(AppError::PageNotFound(format!(
             "Page '{page_id}' not found"
         )));
-    }
+    };
+    admin.check_subject_access(&state.db, &subject_id).await?;
 
     let records = sqlx::query_as::<_, (String, String, String, String, i64, String, String, i64)>(
         r#"
@@ -927,10 +1055,21 @@ pub async fn list_page_assets(
 /// DELETE /api/admin/pages/{id}/assets/{asset_id}
 /// Deletes an asset record and unlinks its physical file.
 pub async fn delete_page_asset(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Path((page_id, asset_id)): Path<(String, String)>,
 ) -> AppResult<Json<SuccessResponse>> {
+    let page_subj: Option<(String,)> =
+        sqlx::query_as("SELECT draft_subject_id FROM pages WHERE id = ?")
+            .bind(&page_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((subject_id,)) = page_subj else {
+        return Err(AppError::PageNotFound(format!(
+            "Page '{page_id}' not found"
+        )));
+    };
+    admin.check_subject_access(&state.db, &subject_id).await?;
     let row: Option<(String,)> =
         sqlx::query_as("SELECT stored_name FROM assets WHERE id = ? AND page_id = ?")
             .bind(&asset_id)

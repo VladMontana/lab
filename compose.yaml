@@ -24,6 +24,9 @@ services:
       - ADMIN_USERNAME=admin
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - SESSION_SECRET=${SESSION_SECRET:-}
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.28.0.10}
+    networks:
+      - labnotes_net
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/healthz"]
       interval: 10s
@@ -47,6 +50,17 @@ services:
     depends_on:
       app:
         condition: service_healthy
+    networks:
+      labnotes_net:
+        ipv4_address: 172.28.0.10
+
+networks:
+  labnotes_net:
+    name: labnotes_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   data:

@@ -144,6 +144,9 @@
       // Load assets
       if (pageId) {
         assets = await api.getAdminPageAssets(pageId);
+        selectedAttachmentIds = assets
+          .filter((a) => a.kind === 'attachment' && a.is_published)
+          .map((a) => a.id);
       }
 
       // Check LocalStorage for uncommitted drafts

@@ -16,6 +16,7 @@ pub struct LoginRequest {
 pub struct AdminUserDto {
     pub id: i64,
     pub username: String,
+    pub role: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,7 +35,32 @@ pub struct LogoutResponse {
 pub struct MeResponse {
     pub id: i64,
     pub username: String,
+    pub role: String,
     pub csrf_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAccountDto {
+    pub id: i64,
+    pub username: String,
+    pub role: String,
+    pub subject_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateAdminAccountRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub subject_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateAdminAccountRequest {
+    pub password: Option<String>,
+    pub subject_ids: Option<Vec<String>>,
 }
 
 // ============================================================================

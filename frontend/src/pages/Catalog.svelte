@@ -242,9 +242,6 @@
             <time datetime={page.published_at}>{formatDate(page.published_at)}</time>
           </div>
           <h2 class="page-card-title">{page.title}</h2>
-          {#if page.snippet}
-            <p class="page-card-snippet">{page.snippet}</p>
-          {/if}
         </a>
       {/each}
     </div>

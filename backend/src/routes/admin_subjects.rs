@@ -28,28 +28,50 @@ pub fn router() -> Router<AppState> {
 }
 
 /// GET /api/admin/subjects
-/// Lists all subjects with count of draft pages belonging to each subject.
+/// Lists subjects accessible to the current user with count of draft pages.
 pub async fn list_subjects(
-    _admin: AdminUser,
+    admin: AdminUser,
     State(state): State<AppState>,
 ) -> AppResult<Json<Vec<SubjectResponse>>> {
-    let rows = sqlx::query_as::<_, (String, String, i64, String, String, i64)>(
-        r#"
-        SELECT 
-            s.id, 
-            s.name, 
-            s.position, 
-            s.created_at, 
-            s.updated_at, 
-            CAST(COUNT(p.id) AS INTEGER) AS page_count
-        FROM subjects s
-        LEFT JOIN pages p ON p.draft_subject_id = s.id
-        GROUP BY s.id
-        ORDER BY s.position ASC, s.name ASC
-        "#,
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let rows = if admin.is_admin() {
+        sqlx::query_as::<_, (String, String, i64, String, String, i64)>(
+            r#"
+            SELECT 
+                s.id, 
+                s.name, 
+                s.position, 
+                s.created_at, 
+                s.updated_at, 
+                CAST(COUNT(p.id) AS INTEGER) AS page_count
+            FROM subjects s
+            LEFT JOIN pages p ON p.draft_subject_id = s.id
+            GROUP BY s.id
+            ORDER BY s.position ASC, s.name ASC
+            "#,
+        )
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query_as::<_, (String, String, i64, String, String, i64)>(
+            r#"
+            SELECT 
+                s.id, 
+                s.name, 
+                s.position, 
+                s.created_at, 
+                s.updated_at, 
+                CAST(COUNT(p.id) AS INTEGER) AS page_count
+            FROM subjects s
+            INNER JOIN admin_subject_access asa ON asa.subject_id = s.id AND asa.admin_id = ?1
+            LEFT JOIN pages p ON p.draft_subject_id = s.id
+            GROUP BY s.id
+            ORDER BY s.position ASC, s.name ASC
+            "#,
+        )
+        .bind(admin.id)
+        .fetch_all(&state.db)
+        .await?
+    };
 
     let subjects = rows
         .into_iter()
@@ -69,10 +91,11 @@ pub async fn list_subjects(
 /// POST /api/admin/subjects
 /// Creates a new subject. If position is omitted, places at end.
 pub async fn create_subject(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Json(req): Json<CreateSubjectRequest>,
 ) -> AppResult<(StatusCode, Json<SubjectResponse>)> {
+    admin.require_admin()?;
     let name = req.name.trim();
     if name.is_empty() {
         return Err(AppError::validation("Subject name cannot be empty"));
@@ -115,11 +138,12 @@ pub async fn create_subject(
 /// PATCH /api/admin/subjects/{id}
 /// Updates subject name, position, or both.
 pub async fn update_subject(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<UpdateSubjectRequest>,
 ) -> AppResult<Json<SubjectResponse>> {
+    admin.require_admin()?;
     if req.name.is_none() && req.position.is_none() {
         return Err(AppError::validation(
             "At least one field (name or position) must be provided",
@@ -183,41 +207,59 @@ pub async fn update_subject(
 /// DELETE /api/admin/subjects/{id}
 /// Deletes subject if empty. Returns HTTP 409 SUBJECT_NOT_EMPTY if pages reference it.
 pub async fn delete_subject(
-    _admin: CsrfProtected,
+    admin: CsrfProtected,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<Json<SuccessResponse>> {
-    // 1. Verify subject exists
-    let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM subjects WHERE id = ?")
+    admin.require_admin()?;
+    let mut conn = state.db.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+    let result: AppResult<()> = async {
+        // 1. Verify subject exists
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM subjects WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+        if exists.is_none() {
+            return Err(AppError::not_found(format!("Subject '{id}' not found")));
+        }
+
+        // 2. Check for dependent draft pages or publications
+        let page_count: (i64,) = sqlx::query_as(
+            r#"
+            SELECT 
+                (SELECT COUNT(*) FROM pages WHERE draft_subject_id = ?1) +
+                (SELECT COUNT(*) FROM publications WHERE subject_id = ?1) AS total_count
+            "#,
+        )
         .bind(&id)
-        .fetch_optional(&state.db)
+        .fetch_one(&mut *conn)
         .await?;
 
-    if exists.is_none() {
-        return Err(AppError::not_found(format!("Subject '{id}' not found")));
+        if page_count.0 > 0 {
+            return Err(AppError::SubjectNotEmpty);
+        }
+
+        // 3. Delete subject
+        sqlx::query("DELETE FROM subjects WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *conn)
+            .await?;
+
+        Ok(())
     }
+    .await;
 
-    // 2. Check for dependent draft pages or publications
-    let page_count: (i64,) = sqlx::query_as(
-        r#"
-        SELECT 
-            (SELECT COUNT(*) FROM pages WHERE draft_subject_id = ?1) +
-            (SELECT COUNT(*) FROM publications WHERE subject_id = ?1) AS total_count
-        "#,
-    )
-    .bind(&id)
-    .fetch_one(&state.db)
-    .await?;
-
-    if page_count.0 > 0 {
-        return Err(AppError::SubjectNotEmpty);
+    match result {
+        Ok(()) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(Json(SuccessResponse { success: true }))
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(err)
+        }
     }
-
-    // 3. Delete subject
-    sqlx::query("DELETE FROM subjects WHERE id = ?")
-        .bind(&id)
-        .execute(&state.db)
-        .await?;
-
-    Ok(Json(SuccessResponse { success: true }))
 }

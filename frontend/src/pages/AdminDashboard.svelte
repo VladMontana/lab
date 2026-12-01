@@ -4,6 +4,7 @@
   import { auth, subjects as subjectsStore } from '../lib/stores';
   import {
     api,
+    type AdminAccountItem,
     type AdminPageListItem,
     type SubjectResponse,
     ApiClientError,
@@ -12,12 +13,14 @@
   import Modal from '../components/Modal.svelte';
 
   // State
-  let activeTab = $state<'pages' | 'subjects'>('pages');
+  let activeTab = $state<'pages' | 'subjects' | 'users'>('pages');
   let isLoading = $state(true);
+  let isAdmin = $derived($auth.user?.role === 'admin');
 
   // Pages state
   let pages = $state<AdminPageListItem[]>([]);
   let subjects = $state<SubjectResponse[]>([]);
+  let users = $state<AdminAccountItem[]>([]);
   let selectedSubjectFilter = $state<string>('all');
   let selectedStatusFilter = $state<'all' | 'published' | 'draft' | 'modified'>('all');
   let searchQuery = $state('');
@@ -47,6 +50,23 @@
   let deleteSubjectError = $state<string | null>(null);
   let isDeletingSubject = $state(false);
 
+  // Teachers management modals
+  let newUserModalOpen = $state(false);
+  let newUserName = $state('');
+  let newUserPassword = $state('');
+  let newUserSubjectIds = $state<string[]>([]);
+  let isCreatingUser = $state(false);
+
+  let editUserModalOpen = $state(false);
+  let userToEdit = $state<AdminAccountItem | null>(null);
+  let editUserPassword = $state('');
+  let editUserSubjectIds = $state<string[]>([]);
+  let isUpdatingUser = $state(false);
+
+  let deleteUserModalOpen = $state(false);
+  let userToDelete = $state<AdminAccountItem | null>(null);
+  let isDeletingUser = $state(false);
+
   onMount(async () => {
     // 1. Auth Guard: verify author session
     try {
@@ -55,6 +75,7 @@
         router.navigate('/admin/login');
         return;
       }
+      auth.loginSuccess({ id: me.id, username: me.username, role: me.role });
     } catch {
       router.navigate('/admin/login');
       return;
@@ -66,12 +87,14 @@
   async function loadData() {
     isLoading = true;
     try {
-      const [fetchedPages, fetchedSubjects] = await Promise.all([
+      const [fetchedPages, fetchedSubjects, fetchedUsers] = await Promise.all([
         api.getAdminPages(),
         api.getAdminSubjects(),
+        isAdmin ? api.getAdminUsers() : Promise.resolve([]),
       ]);
       pages = fetchedPages;
       subjects = fetchedSubjects;
+      users = fetchedUsers;
       if (subjects.length > 0 && !newPageSubjectId) {
         newPageSubjectId = subjects[0].id;
       }
@@ -259,6 +282,86 @@
     await auth.logout();
     router.navigate('/admin/login');
   }
+
+  function toggleSubjectId(list: string[], id: string, checked: boolean): string[] {
+    return checked ? (list.includes(id) ? list : [...list, id]) : list.filter((x) => x !== id);
+  }
+
+  async function handleCreateUser() {
+    if (!newUserName.trim() || newUserPassword.length < 8) {
+      toast.error('Введите логин и пароль (от 8 символов)');
+      return;
+    }
+    isCreatingUser = true;
+    try {
+      await api.createAdminUser({
+        username: newUserName.trim(),
+        password: newUserPassword,
+        subject_ids: newUserSubjectIds,
+      });
+      toast.success('Преподаватель добавлен');
+      newUserModalOpen = false;
+      newUserName = '';
+      newUserPassword = '';
+      newUserSubjectIds = [];
+      await loadData();
+    } catch (err: any) {
+      toast.error(err.message || 'Ошибка создания преподавателя');
+    } finally {
+      isCreatingUser = false;
+    }
+  }
+
+  function promptEditUser(u: AdminAccountItem) {
+    userToEdit = u;
+    editUserPassword = '';
+    editUserSubjectIds = [...u.subject_ids];
+    editUserModalOpen = true;
+  }
+
+  async function handleUpdateUser() {
+    if (!userToEdit) return;
+    if (editUserPassword && editUserPassword.length < 8) {
+      toast.error('Новый пароль должен быть не менее 8 символов');
+      return;
+    }
+    isUpdatingUser = true;
+    try {
+      await api.updateAdminUser(userToEdit.id, {
+        ...(editUserPassword ? { password: editUserPassword } : {}),
+        subject_ids: editUserSubjectIds,
+      });
+      toast.success('Данные преподавателя обновлены');
+      editUserModalOpen = false;
+      userToEdit = null;
+      await loadData();
+    } catch (err: any) {
+      toast.error(err.message || 'Ошибка обновления преподавателя');
+    } finally {
+      isUpdatingUser = false;
+    }
+  }
+
+  function promptDeleteUser(u: AdminAccountItem) {
+    userToDelete = u;
+    deleteUserModalOpen = true;
+  }
+
+  async function confirmDeleteUser() {
+    if (!userToDelete) return;
+    isDeletingUser = true;
+    try {
+      await api.deleteAdminUser(userToDelete.id);
+      toast.success(`Учётная запись «${userToDelete.username}» удалена`);
+      deleteUserModalOpen = false;
+      userToDelete = null;
+      await loadData();
+    } catch (err: any) {
+      toast.error(err.message || 'Ошибка удаления учётной записи');
+    } finally {
+      isDeletingUser = false;
+    }
+  }
 </script>
 
 <div class="admin-dashboard-container">
@@ -307,6 +410,16 @@
     >
       📚 Предметы ({subjects.length})
     </button>
+    {#if isAdmin}
+      <button
+        type="button"
+        class="tab-btn"
+        class:active={activeTab === 'users'}
+        onclick={() => (activeTab = 'users')}
+      >
+        👩‍🏫 Преподаватели ({users.length})
+      </button>
+    {/if}
   </nav>
 
   {#if isLoading}
@@ -440,13 +553,15 @@
     <section class="tab-content" aria-label="Список предметов">
       <div class="subjects-header-row">
         <h3>Предметы и дисциплины</h3>
-        <button
-          type="button"
-          class="btn btn-primary btn-sm"
-          onclick={() => (newSubjectModalOpen = true)}
-        >
-          + Добавить предмет
-        </button>
+        {#if isAdmin}
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            onclick={() => (newSubjectModalOpen = true)}
+          >
+            + Добавить предмет
+          </button>
+        {/if}
       </div>
 
       <div class="subjects-list">
@@ -459,24 +574,109 @@
               </span>
             </div>
 
-            <div class="subject-actions">
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm"
-                onclick={() => promptEditSubject(subj)}
-              >
-                Переименовать
-              </button>
-              <button
-                type="button"
-                class="btn btn-danger btn-sm"
-                onclick={() => promptDeleteSubject(subj)}
-              >
-                Удалить
-              </button>
-            </div>
+            {#if isAdmin}
+              <div class="subject-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  onclick={() => promptEditSubject(subj)}
+                >
+                  Переименовать
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  onclick={() => promptDeleteSubject(subj)}
+                >
+                  Удалить
+                </button>
+              </div>
+            {/if}
           </div>
         {/each}
+      </div>
+    </section>
+  {:else if activeTab === 'users' && isAdmin}
+    <!-- Teachers Management Tab -->
+    <section class="tab-content" aria-label="Список преподавателей">
+      <div class="subjects-header-row">
+        <h3>Преподаватели и доступ к предметам</h3>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          onclick={() => {
+            newUserName = '';
+            newUserPassword = '';
+            newUserSubjectIds = [];
+            newUserModalOpen = true;
+          }}
+        >
+          + Добавить преподавателя
+        </button>
+      </div>
+
+      <div class="pages-table-wrapper">
+        <table class="pages-table">
+          <thead>
+            <tr>
+              <th>Логин</th>
+              <th>Роль</th>
+              <th>Доступные предметы</th>
+              <th>Создан</th>
+              <th class="actions-col">Действия</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each users as u (u.id)}
+              <tr>
+                <td class="page-title-cell">
+                  <strong>{u.username}</strong>
+                  {#if $auth.user?.id === u.id}
+                    <span class="badge badge-draft" style="margin-left: 6px;">вы</span>
+                  {/if}
+                </td>
+                <td>
+                  <span class="badge {u.role === 'admin' ? 'badge-published' : 'badge-modified'}">
+                    {u.role === 'admin' ? 'Админ' : 'Преподаватель'}
+                  </span>
+                </td>
+                <td>
+                  {#if u.role === 'admin'}
+                    <span class="subject-tag">Все предметы</span>
+                  {:else if u.subject_ids.length === 0}
+                    <span class="user-greeting">Нет назначенных предметов</span>
+                  {:else}
+                    <div style="display: flex; flex-wrap: wrap; gap: 4px;">
+                      {#each u.subject_ids as sid}
+                        <span class="subject-tag">{getSubjectName(sid)}</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </td>
+                <td class="date-cell">{new Date(u.created_at).toLocaleDateString()}</td>
+                <td class="actions-cell">
+                  <button
+                    type="button"
+                    class="action-btn edit"
+                    onclick={() => promptEditUser(u)}
+                  >
+                    ✏️ Настроить
+                  </button>
+                  {#if $auth.user?.id !== u.id}
+                    <button
+                      type="button"
+                      class="action-btn delete"
+                      title="Удалить преподавателя"
+                      onclick={() => promptDeleteUser(u)}
+                    >
+                      🗑️
+                    </button>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
       </div>
     </section>
   {/if}
@@ -713,9 +913,177 @@
   {/snippet}
 </Modal>
 
+<!-- New Teacher Modal -->
+<Modal
+  open={newUserModalOpen}
+  title="Добавить преподавателя"
+  onclose={() => (newUserModalOpen = false)}
+>
+  <form onsubmit={(e) => { e.preventDefault(); handleCreateUser(); }}>
+    <div class="form-group">
+      <label for="new-user-name">Логин:</label>
+      <input
+        id="new-user-name"
+        type="text"
+        class="form-control"
+        placeholder="Например: ivanov"
+        bind:value={newUserName}
+        maxlength="64"
+        required
+      />
+    </div>
+    <div class="form-group">
+      <label for="new-user-pwd">Пароль (от 8 символов):</label>
+      <input
+        id="new-user-pwd"
+        type="password"
+        class="form-control"
+        bind:value={newUserPassword}
+        minlength="8"
+        required
+      />
+    </div>
+    <div class="form-group">
+      <span style="display: block; margin-bottom: 6px; font-weight: 500;">Доступные предметы:</span>
+      {#if subjects.length === 0}
+        <p class="user-greeting">Сначала создайте хотя бы один предмет.</p>
+      {:else}
+        <div style="display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;">
+          {#each subjects as subj (subj.id)}
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+              <input
+                type="checkbox"
+                checked={newUserSubjectIds.includes(subj.id)}
+                onchange={(e) =>
+                  (newUserSubjectIds = toggleSubjectId(
+                    newUserSubjectIds,
+                    subj.id,
+                    (e.target as HTMLInputElement).checked
+                  ))}
+              />
+              <span>{subj.name}</span>
+            </label>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </form>
+
+  {#snippet footer()}
+    <button
+      type="button"
+      class="btn btn-secondary"
+      onclick={() => (newUserModalOpen = false)}
+      disabled={isCreatingUser}
+    >
+      Отмена
+    </button>
+    <button
+      type="button"
+      class="btn btn-primary"
+      onclick={handleCreateUser}
+      disabled={isCreatingUser || !newUserName.trim() || newUserPassword.length < 8}
+    >
+      {isCreatingUser ? 'Создание...' : 'Создать'}
+    </button>
+  {/snippet}
+</Modal>
+
+<!-- Edit Teacher Modal -->
+<Modal
+  open={editUserModalOpen}
+  title="Настроить доступ: {userToEdit?.username || ''}"
+  onclose={() => (editUserModalOpen = false)}
+>
+  <form onsubmit={(e) => { e.preventDefault(); handleUpdateUser(); }}>
+    <div class="form-group">
+      <label for="edit-user-pwd">Новый пароль (оставьте пустым, чтобы не менять):</label>
+      <input
+        id="edit-user-pwd"
+        type="password"
+        class="form-control"
+        placeholder="Минимум 8 символов"
+        bind:value={editUserPassword}
+      />
+    </div>
+    {#if userToEdit?.role !== 'admin'}
+      <div class="form-group">
+        <span style="display: block; margin-bottom: 6px; font-weight: 500;">Доступные предметы:</span>
+        <div style="display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;">
+          {#each subjects as subj (subj.id)}
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+              <input
+                type="checkbox"
+                checked={editUserSubjectIds.includes(subj.id)}
+                onchange={(e) =>
+                  (editUserSubjectIds = toggleSubjectId(
+                    editUserSubjectIds,
+                    subj.id,
+                    (e.target as HTMLInputElement).checked
+                  ))}
+              />
+              <span>{subj.name}</span>
+            </label>
+          {/each}
+        </div>
+      </div>
+    {/if}
+  </form>
+
+  {#snippet footer()}
+    <button
+      type="button"
+      class="btn btn-secondary"
+      onclick={() => (editUserModalOpen = false)}
+      disabled={isUpdatingUser}
+    >
+      Отмена
+    </button>
+    <button
+      type="button"
+      class="btn btn-primary"
+      onclick={handleUpdateUser}
+      disabled={isUpdatingUser}
+    >
+      {isUpdatingUser ? 'Сохранение...' : 'Сохранить'}
+    </button>
+  {/snippet}
+</Modal>
+
+<!-- Delete Teacher Modal -->
+<Modal
+  open={deleteUserModalOpen}
+  title="Удалить преподавателя?"
+  onclose={() => (deleteUserModalOpen = false)}
+>
+  <p>
+    Удалить учётную запись <strong>«{userToDelete?.username}»</strong>? Все её активные сессии будут завершены.
+  </p>
+
+  {#snippet footer()}
+    <button
+      type="button"
+      class="btn btn-secondary"
+      onclick={() => (deleteUserModalOpen = false)}
+      disabled={isDeletingUser}
+    >
+      Отмена
+    </button>
+    <button
+      type="button"
+      class="btn btn-danger"
+      onclick={confirmDeleteUser}
+      disabled={isDeletingUser}
+    >
+      {isDeletingUser ? 'Удаление...' : 'Удалить'}
+    </button>
+  {/snippet}
+</Modal>
+
 <style>
   .admin-dashboard-container {
-    max-width: 1200px;
+    width: 100%;
+    max-width: 100%;
     margin: 0 auto;
     padding: 24px 20px 60px;
     display: flex;

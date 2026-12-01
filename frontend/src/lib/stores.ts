@@ -29,7 +29,7 @@ function createAuthStore() {
         if (me) {
           set({
             isAuthenticated: true,
-            user: { id: me.id, username: me.username },
+            user: { id: me.id, username: me.username, role: me.role },
             loading: false,
           });
         } else {
